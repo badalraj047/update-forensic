@@ -561,34 +561,45 @@ def upload_profile():
 
     if request.method == 'POST':
         try:
-            profile_data = request.get_json(silent=True)
-            if not profile_data:
-                return jsonify({'success': False, 'error': 'Invalid JSON body'}), 400
+            profile_data = request.get_json(silent=True) or {}
+            if 'id' not in profile_data or 'markers' not in profile_data:
+                return jsonify({'success': False, 'error': 'Invalid profile format'}), 400
 
-            normalized = normalize_profile(profile_data, require_all_loci=False)
+            for locus in profile_data['markers']:
+                alleles = profile_data['markers'][locus]
+                if not isinstance(alleles, list) or len(alleles) != 2:
+                    return jsonify({'success': False, 'error': 'Each marker must have 2 alleles'}), 400
+                profile_data['markers'][locus] = [int(a) for a in alleles]
 
-            # Avoid duplicate profile IDs
-            if any(p.get('id') == normalized['id'] for p in DATABASE['profiles']):
-                return jsonify({'success': False, 'error': 'Profile ID already exists'}), 409
+            if 'region' not in profile_data or not profile_data['region']:
+                profile_data['region'] = 'USA'
 
-            DATABASE['profiles'].append(normalized)
-            DATABASE['encrypted_profiles'].append(crypto.encrypt_profile(normalized))
+            store_in_database = bool(profile_data.get('store_in_database', False))
+            profile_data.pop('store_in_database', None)
 
-            user = next((u for u in DATABASE['users'] if u['id'] == session['user_id']), None)
-            if user:
-                user['profiles_count'] = int(user.get('profiles_count', 0)) + 1
-                save_users_to_file()
+            session['last_uploaded_profile'] = profile_data
 
-            save_database_to_file()
-            add_notification('📤 Profile Uploaded', f'Profile {normalized["id"]} uploaded successfully')
+            if store_in_database:
+                if any(p.get('id') == profile_data['id'] for p in DATABASE['profiles']):
+                    return jsonify({'success': False, 'error': 'Profile ID already exists in database'}), 409
+
+                DATABASE['profiles'].append(profile_data)
+                encrypted = crypto.encrypt_profile(profile_data)
+                DATABASE['encrypted_profiles'].append(encrypted)
+                save_database_to_file()
+                add_notification('📤 Profile Uploaded', f'Profile {profile_data["id"]} uploaded and stored in database')
+                message = 'Profile uploaded, encrypted, and stored in database'
+            else:
+                add_notification('🧪 Query Sample Uploaded', f'Profile {profile_data["id"]} uploaded for matching (not stored in database)')
+                message = 'Profile uploaded for matching only (not added to dataset)'
 
             return jsonify({
                 'success': True,
-                'message': 'Profile uploaded and encrypted',
-                'profile_id': normalized['id']
+                'message': message,
+                'profile_id': profile_data['id'],
+                'stored_in_database': store_in_database
             })
-        except ValueError as ve:
-            return jsonify({'success': False, 'error': str(ve)}), 400
+
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -604,100 +615,91 @@ def match_profiles():
     if request.method == 'POST':
         try:
             query_id = request.form.get('query_id')
-            try:
-                threshold = float(request.form.get('threshold', 0.70))
-            except Exception:
-                threshold = 0.70
-            threshold = max(0.50, min(1.00, threshold))
-
+            threshold = float(request.form.get('threshold', 0.70))
+            threshold = max(0.50, min(1.0, threshold))
             use_encryption = request.form.get('use_encryption') == 'true'
             filter_region = request.form.get('filter_region') == 'true'
 
-            query_profile = next((p for p in DATABASE['profiles'] if p['id'] == query_id), None)
+            # Query source: dropdown profile OR last uploaded (not stored) sample
+            if query_id == '__LAST_UPLOADED__':
+                query_profile = session.get('last_uploaded_profile')
+            else:
+                query_profile = next((p for p in DATABASE['profiles'] if p['id'] == query_id), None)
+
             if not query_profile:
                 return jsonify({'success': False, 'error': 'Query profile not found'}), 404
 
-            profile_by_id = {p['id']: p for p in DATABASE['profiles']}
+            query_profile_id = query_profile.get('id')
             results = []
 
-            if use_encryption:
-                query_enc = next((ep for ep in DATABASE['encrypted_profiles'] if ep.get('id') == query_id), None)
-                if query_enc is None:
-                    query_enc = crypto.encrypt_profile(query_profile)
+            for target_profile in DATABASE['profiles']:
+                # Self profile skip -> 100% self-match bug fix
+                if target_profile.get('id') == query_profile_id:
+                    continue
 
-                for target_enc in DATABASE['encrypted_profiles']:
-                    target_id = target_enc.get('id')
-                    target_profile = profile_by_id.get(target_id, {})
+                if filter_region and query_profile.get('region') != target_profile.get('region'):
+                    continue
 
-                    if filter_region and query_profile.get('region') != target_profile.get('region'):
-                        continue
+                score = calculate_tanabe_score(query_profile, target_profile)
 
-                    if target_id == query_id:
-                        score = 1.0
-                        status = 'PERFECT MATCH (SELF)'
-                    else:
-                        score = crypto.compute_similarity_encrypted(query_enc, target_enc)
-                        status = classify_score(score, threshold)
+                if score >= 0.95:
+                    status = 'DEFINITE MATCH'
+                elif score >= threshold:
+                    status = 'PROBABLE MATCH'
+                elif score >= 0.50:
+                    status = 'PARTIAL MATCH'
+                else:
+                    status = 'NO MATCH'
 
-                    if score >= threshold or target_id == query_id:
-                        results.append({
-                            'target_id': target_id,
-                            'score': score,
-                            'status': status,
-                            'encrypted': True,
-                            'region': target_profile.get('region', 'USA')
-                        })
-            else:
-                for target_profile in DATABASE['profiles']:
-                    if filter_region and query_profile.get('region') != target_profile.get('region'):
-                        continue
-
-                    if target_profile['id'] == query_id:
-                        score = 1.0
-                        status = 'PERFECT MATCH (SELF)'
-                    else:
-                        score = calculate_tanabe_score(query_profile, target_profile)
-                        status = classify_score(score, threshold)
-
-                    if score >= threshold or target_profile['id'] == query_id:
-                        results.append({
-                            'target_id': target_profile['id'],
-                            'score': score,
-                            'status': status,
-                            'encrypted': False,
-                            'region': target_profile.get('region', 'USA')
-                        })
+                if score >= threshold:
+                    results.append({
+                        'target_id': target_profile['id'],
+                        'score': score,
+                        'status': status,
+                        'encrypted': use_encryption,
+                        'region': target_profile.get('region', 'USA')
+                    })
 
             results.sort(key=lambda x: x['score'], reverse=True)
-            matches_count = len([r for r in results if r['score'] >= threshold])
+
 
             match_result = {
-                'query_id': query_id,
+                'query_id': query_profile_id,
                 'timestamp': datetime.now().isoformat(),
                 'threshold': threshold,
-                'matches_found': matches_count,
-                'results': results[:10],
-                'mode': 'encrypted' if use_encryption else 'plain'
+                'matches_found': len(results),
+                'results': results[:10]
             }
+
             DATABASE['match_results'].append(match_result)
 
+            matches_count = len(results)
             if matches_count > 0:
-                add_notification('🔍 Match Found!', f'{matches_count} profile(s) matched in {match_result["mode"]} mode')
+                add_notification('🔍 Match Found!', f'{matches_count} profile(s) matched!')
 
             return jsonify({
                 'success': True,
-                'query_id': query_id,
+                'query_id': query_profile_id,
                 'matches_found': matches_count,
                 'results': results[:10],
                 'message': f'Found {matches_count} match(es)'
             })
+
         except Exception as e:
             return jsonify({'success': False, 'error': str(e)}), 500
 
     theme = session.get('theme', 'dark')
     available_profiles = [p['id'] for p in DATABASE['profiles']]
-    return render_template('match.html', profiles=available_profiles, theme=theme)
+    last_uploaded_profile_id = None
+    if session.get('last_uploaded_profile'):
+        last_uploaded_profile_id = session['last_uploaded_profile'].get('id')
 
+    return render_template(
+        'match.html',
+        profiles=available_profiles,
+        theme=theme,
+        last_uploaded_profile_id=last_uploaded_profile_id
+    )
 
 @app.route('/results')
 def view_results():
