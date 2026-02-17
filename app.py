@@ -488,7 +488,7 @@ def get_user_info():
 
 @app.route('/toggle-theme')
 def toggle_theme():
-    if 'user_id' nssion['user_id'] = user['id']ot in session:
+    if 'user_id' not in session:
         return jsonify({'success': False, 'error': 'Not logged in'}), 401
     current = session.get('theme', 'light')
     session['theme'] = 'dark' if current == 'light' else 'light'
@@ -663,7 +663,6 @@ def match_profiles():
 
             results.sort(key=lambda x: x['score'], reverse=True)
 
-
             match_result = {
                 'query_id': query_profile_id,
                 'timestamp': datetime.now().isoformat(),
@@ -701,6 +700,7 @@ def match_profiles():
         theme=theme,
         last_uploaded_profile_id=last_uploaded_profile_id
     )
+
 
 @app.route('/results')
 def view_results():
